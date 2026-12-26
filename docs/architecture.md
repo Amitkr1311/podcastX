@@ -14,9 +14,8 @@ flowchart LR
     Middleware[Clerk middleware]
     Convex[Convex functions and database]
     Storage[Convex file storage]
-    OpenAI[OpenAI]
     Deepgram[Deepgram speech generation]
-    HuggingFace[Hugging Face image generation]
+    WorkersAI[Cloudflare Workers AI text and image generation]
     Clerk[Clerk identity]
 
     Browser --> Next
@@ -30,9 +29,8 @@ flowchart LR
     Protected --> Convex
     Public --> Convex
     Convex --> Storage
-    Convex --> OpenAI
     Convex --> Deepgram
-    Convex --> HuggingFace
+    Convex --> WorkersAI
     Clerk -- user lifecycle webhook --> Convex
 ```
 
@@ -71,7 +69,7 @@ The `/` homepage is excluded from the middleware matcher because it is public. S
 ## Podcast creation flow
 
 1. The creator enters a title, description, script or topic, voice choices, and image prompt in the create form.
-2. Convex actions call OpenAI for conversational text processing, Deepgram for speech generation, and Hugging Face for AI artwork when those features are selected.
+2. Convex actions call Cloudflare Workers AI for conversational text processing and AI artwork, and Deepgram for speech generation, when those features are selected.
 3. The browser uploads generated audio and image files to Convex storage using generated upload URLs. Custom artwork can also be uploaded directly.
 4. The create mutation associates the stored media and podcast metadata with the authenticated user.
 5. Convex queries provide trending, search, creator profile, and podcast detail data to the app.

@@ -1,4 +1,7 @@
-import type OpenAI from "openai";
+type ChatMessage = {
+  role: "system" | "user" | "assistant";
+  content: string;
+};
 
 const CONVERSATION_REWRITE_SYSTEM_PROMPT = `
 You convert user text into a 2-speaker podcast dialogue.
@@ -80,8 +83,8 @@ const FEW_SHOT_EXAMPLES: ExamplePair[] = [
 
 export function buildConversationRewriteMessages(
   input: string,
-): OpenAI.Chat.Completions.ChatCompletionMessageParam[] {
-  const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
+): ChatMessage[] {
+  const messages: ChatMessage[] = [
     {
       role: "system",
       content: CONVERSATION_REWRITE_SYSTEM_PROMPT,

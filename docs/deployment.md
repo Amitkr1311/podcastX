@@ -10,9 +10,9 @@ Set production environment variables in the hosting platform before deploying:
 
 Set the AI provider and webhook secrets in the Convex production deployment:
 
-- `OPENAI_API_KEY`
 - `DEEPGRAM_API_KEY`
-- `HUGGING_FACE_API_KEY`
+- `CLOUDFLARE_ACCOUNT_ID`
+- `CLOUDFLARE_API_TOKEN`
 - `CLERK_WEBHOOK_SECRET`
 
 Use separate development and production credentials. Do not copy local development secrets into public build artifacts.

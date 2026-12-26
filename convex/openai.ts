@@ -1,7 +1,6 @@
 import { action } from "./_generated/server";
 import { v } from "convex/values";
 import { DeepgramClient } from "@deepgram/sdk";
-import OpenAI from "openai";
 import { buildConversationRewriteMessages } from "./prompt";
 
 if (!process.env.DEEPGRAM_API_KEY) {
@@ -10,15 +9,16 @@ if (!process.env.DEEPGRAM_API_KEY) {
   );
 }
 
-if (!process.env.HUGGING_FACE_API_KEY) {
-  console.warn(
-    "HUGGING_FACE_API_KEY is not set - set it in your Convex env vars or .env.local",
-  );
-}
+const IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
+const CHAT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 
-if (!process.env.OPENAI_API_KEY) {
+const hasCloudflareCredentials = Boolean(
+  process.env.CLOUDFLARE_ACCOUNT_ID && process.env.CLOUDFLARE_API_TOKEN,
+);
+
+if (!hasCloudflareCredentials) {
   console.warn(
-    "OPENAI_API_KEY is not set - conversational rewrite will use fallback mode",
+    "CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN is not set - thumbnails will fail and topics will not be rewritten as a conversation",
   );
 }
 
@@ -63,11 +63,53 @@ async function withRetry<T>(
  */
 function arrayBufferToBase64(buffer: ArrayBuffer | Uint8Array) {
   const bytes = new Uint8Array(buffer);
-  let binary = "";
-  for (let i = 0; i < bytes.byteLength; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  // Encode in slices to keep memory low for long audio. The slice size must be a
+  // multiple of 3 so that padding only appears at the end.
+  const sliceSize = 3 * 8192;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += sliceSize) {
+    const slice = Array.from(bytes.subarray(i, i + sliceSize));
+    parts.push(btoa(String.fromCharCode.apply(null, slice)));
   }
-  return btoa(binary);
+  return parts.join("");
+}
+
+/**
+ * Run a model on Cloudflare Workers AI and return its `result`.
+ */
+async function runWorkersAI<T>(
+  model: string,
+  body: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<T> {
+  const response = await fetch(
+    `https://api.cloudflare.com/client/v4/accounts/${process.env.CLOUDFLARE_ACCOUNT_ID}/ai/run/${model}`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    },
+  );
+
+  const data = (await response.json().catch(() => null)) as {
+    success?: boolean;
+    result?: T;
+    errors?: { message?: string }[];
+  } | null;
+
+  if (!response.ok || !data?.success || !data.result) {
+    const details = data?.errors?.map((error) => error.message).join("; ");
+    throw Object.assign(
+      new Error(`Cloudflare Workers AI error: ${details || response.statusText}`),
+      { status: response.status },
+    );
+  }
+
+  return data.result;
 }
 
 function concatUint8Arrays(chunks: Uint8Array[]) {
@@ -108,41 +150,80 @@ type ConversationTurn = {
   text: string;
 };
 
-const MAX_CONVERSATION_TURNS = 10;
 const MAX_TTS_CONCURRENCY = 3;
+// Deepgram rejects requests over 2000 characters with a 413.
+const MAX_TTS_CHARS = 1900;
+// The audio is returned to the client as base64, and Convex caps return values
+// at 16 MiB. Refuse oversized input before spending any Deepgram credit.
+const MAX_INPUT_CHARS = 20000;
+// buildConversationRewriteMessages only sends this many characters to the model.
+// Longer input is read as written so that nothing is dropped.
+const MAX_REWRITE_INPUT_CHARS = 5000;
+
+// Labels that always mean "someone is speaking", e.g. "Host", "Guest 2",
+// "Speaker A", "Host (Alex)".
+const ROLE_LABEL =
+  "(?:co-?host|host|guest|speaker|interviewer|interviewee|moderator|narrator)(?:\\s+(?:[a-z]|\\d{1,2}))?(?:\\s*\\([^)\\n]{1,40}\\))?";
+const ROLE_LINE = new RegExp(`^(${ROLE_LABEL})\\s*:\\s*(.*)$`, "i");
+const INLINE_ROLE = new RegExp(
+  `([.!?…]["')\\]]*)[ \\t]+(?=${ROLE_LABEL}\\s*:)`,
+  "gi",
+);
+// Up to three words before a colon might be a speaker name, e.g. "Alex: hi".
+const NAME_LINE =
+  /^([A-Za-z][\w.'-]*(?:[ \t]+[\w.'()-]+){0,2})[ \t]*:(?:[ \t]+(.*))?$/;
+
+const ABBREVIATION_END = /(?:^|\s)(?:mr|mrs|ms|dr|prof|sr|jr|st|vs|e\.g|i\.e)\.$/i;
 
 function getCompanionVoice(voice: string) {
   return voicePairMap[voice] ?? "echo";
 }
 
 function cleanSpeechText(text: string) {
-  const withoutLeadingLabel = text.replace(
-    /^([A-Za-z][A-Za-z0-9 _().'-]{0,60})\s*:\s*/i,
-    "",
-  );
-  const normalized = withoutLeadingLabel.replace(/\s+/g, " ").trim();
-  if (!normalized) return "";
-  if (/[.!?]$/.test(normalized)) return normalized;
-  return `${normalized}.`;
+  const normalized = text.replace(/\s+/g, " ").trim();
+  const withoutRole = (normalized.match(ROLE_LINE)?.[2] ?? normalized).trim();
+  if (!withoutRole) return "";
+  if (/[.!?…]["')\]]*$/.test(withoutRole)) return withoutRole;
+  return `${withoutRole}.`;
+}
+
+/**
+ * Split text into pieces of at most maxChars, preferring sentence boundaries,
+ * then word boundaries, then a hard cut.
+ */
+function splitForTTS(text: string, maxChars = MAX_TTS_CHARS): string[] {
+  if (text.length <= maxChars) return [text];
+
+  const units = splitSentences(text)
+    .flatMap((sentence) =>
+      sentence.length <= maxChars ? [sentence] : sentence.split(" "),
+    )
+    .flatMap((unit) => {
+      const parts: string[] = [];
+      for (let i = 0; i < unit.length; i += maxChars) {
+        parts.push(unit.slice(i, i + maxChars));
+      }
+      return parts;
+    });
+
+  const pieces: string[] = [];
+  let current = "";
+  for (const unit of units) {
+    if (current && current.length + 1 + unit.length > maxChars) {
+      pieces.push(current);
+      current = unit;
+    } else {
+      current = current ? `${current} ${unit}` : unit;
+    }
+  }
+  if (current) pieces.push(current);
+  return pieces;
 }
 
 function normalizeConversationTurns(turns: ConversationTurn[]) {
-  const normalized: ConversationTurn[] = [];
-
-  for (const turn of turns) {
-    const cleaned = cleanSpeechText(turn.text);
-    if (!cleaned) continue;
-
-    const expectedSpeaker: Speaker =
-      normalized.length % 2 === 0 ? "A" : "B";
-
-    normalized.push({
-      speaker: turn.speaker ?? expectedSpeaker,
-      text: cleaned,
-    });
-
-    if (normalized.length >= MAX_CONVERSATION_TURNS) break;
-  }
+  const normalized = turns
+    .map((turn) => ({ speaker: turn.speaker, text: cleanSpeechText(turn.text) }))
+    .filter((turn) => turn.text.length > 0);
 
   if (normalized.length === 1) {
     normalized.push({
@@ -151,73 +232,108 @@ function normalizeConversationTurns(turns: ConversationTurn[]) {
     });
   }
 
-  // Enforce alternating speakers for better conversational pacing.
-  for (let i = 1; i < normalized.length; i++) {
-    if (normalized[i].speaker === normalized[i - 1].speaker) {
-      normalized[i].speaker = normalized[i - 1].speaker === "A" ? "B" : "A";
-    }
-  }
-
-  return normalized;
+  return normalized.flatMap((turn) =>
+    splitForTTS(turn.text).map((text) => ({ speaker: turn.speaker, text })),
+  );
 }
 
 function chooseSpeakerForLabel(
-  normalizedLabel: string,
+  label: string,
   speakerMap: Map<string, Speaker>,
 ): Speaker {
-  if (speakerMap.has(normalizedLabel)) {
-    return speakerMap.get(normalizedLabel)!;
+  const existing = speakerMap.get(label);
+  if (existing) return existing;
+
+  const taken = new Set(speakerMap.values());
+  let preferred: Speaker = taken.has("A") ? "B" : "A";
+  if (/^guest\b/.test(label) || /^speaker (?:b|2)\b/.test(label)) {
+    preferred = "B";
+  } else if (/^host\b/.test(label) || /^speaker (?:a|1)\b/.test(label)) {
+    preferred = "A";
   }
 
-  if (normalizedLabel.includes("host")) {
-    speakerMap.set(normalizedLabel, "A");
-    return "A";
-  }
+  // Give a new speaker the unused voice when there still is one.
+  const other: Speaker = preferred === "A" ? "B" : "A";
+  const speaker = taken.has(preferred) && !taken.has(other) ? other : preferred;
 
-  if (normalizedLabel.includes("guest")) {
-    speakerMap.set(normalizedLabel, "B");
-    return "B";
-  }
-
-  const nextSpeaker: Speaker = speakerMap.size % 2 === 0 ? "A" : "B";
-  speakerMap.set(normalizedLabel, nextSpeaker);
-  return nextSpeaker;
+  speakerMap.set(label, speaker);
+  return speaker;
 }
 
 function parseTurnsFromLabeledInput(input: string): ConversationTurn[] {
-  const normalizedInput = input.trim().replace(/^\s*["']|["']\s*$/g, "");
-  if (!normalizedInput) return [];
+  const lines = input
+    .trim()
+    .replace(/^\s*["']|["']\s*$/g, "")
+    // Put "Host: Hi. Guest: Hello." style scripts on separate lines.
+    .replace(INLINE_ROLE, "$1\n")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const role = line.match(ROLE_LINE);
+      const match = role ?? line.match(NAME_LINE);
+      return {
+        line,
+        isRole: Boolean(role),
+        label: match?.[1].toLowerCase().replace(/\s+/g, " "),
+        text: match?.[2] ?? "",
+      };
+    });
 
-  // Capture "Label: content" blocks until the next "Label:" line.
-  const blockRegex =
-    /(?:^|\n)\s*([A-Za-z][A-Za-z0-9 _().'-]{0,60})\s*:\s*([\s\S]*?)(?=\n\s*[A-Za-z][A-Za-z0-9 _().'-]{0,60}\s*:|$)/g;
-
-  const speakerMap = new Map<string, Speaker>();
-  const parsedTurns: ConversationTurn[] = [];
-
-  let match: RegExpExecArray | null;
-  while ((match = blockRegex.exec(normalizedInput)) !== null) {
-    const rawLabel = (match[1] ?? "").trim();
-    const text = (match[2] ?? "").trim();
-    if (!rawLabel || !text) continue;
-
-    const normalizedLabel = rawLabel.toLowerCase().replace(/\s+/g, " ");
-    const speaker = chooseSpeakerForLabel(normalizedLabel, speakerMap);
-
-    parsedTurns.push({ speaker, text });
+  const counts = new Map<string, number>();
+  const roles = new Set<string>();
+  for (const { label, isRole } of lines) {
+    if (!label) continue;
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+    if (isRole) roles.add(label);
   }
 
-  if (parsedTurns.length < 2) return [];
-  return normalizeConversationTurns(parsedTurns);
+  // Ordinary prose also contains "Some words: ...", so a non-role label only
+  // counts as a speaker if it repeats or the text is clearly a two-person script.
+  const isTwoPersonScript = counts.size <= 2 && Boolean(lines[0]?.label);
+  const isSpeaker = (label: string) =>
+    roles.has(label) || counts.get(label)! >= 2 || isTwoPersonScript;
+
+  const speakers = Array.from(counts.keys()).filter(isSpeaker);
+  if (roles.size === 0 && speakers.length < 2) return [];
+
+  const speakerMap = new Map<string, Speaker>();
+  const turns: ConversationTurn[] = [];
+  let labeledTurns = 0;
+
+  for (const { line, label, text } of lines) {
+    if (label && isSpeaker(label)) {
+      turns.push({ speaker: chooseSpeakerForLabel(label, speakerMap), text });
+      labeledTurns++;
+    } else if (turns.length > 0) {
+      const last = turns[turns.length - 1];
+      last.text = `${last.text} ${line}`.trim();
+    } else {
+      // Text before the first label, such as a title or intro.
+      turns.push({ speaker: "A", text: line });
+    }
+  }
+
+  if (labeledTurns < 2) return [];
+  return normalizeConversationTurns(turns);
 }
 
 function splitSentences(input: string) {
   const normalized = input.replace(/\s+/g, " ").trim();
   if (!normalized) return [];
 
-  return (normalized.match(/[^.!?]+[.!?]?/g) ?? [])
-    .map((sentence) => sentence.trim())
-    .filter(Boolean);
+  // Only break where whitespace follows the punctuation, so "3.5" and
+  // "Node.js" stay intact.
+  const sentences: string[] = [];
+  for (const part of normalized.split(/(?<=[.!?…]["')\]]*)\s+/)) {
+    const previous = sentences[sentences.length - 1];
+    if (previous && ABBREVIATION_END.test(previous)) {
+      sentences[sentences.length - 1] = `${previous} ${part}`;
+    } else {
+      sentences.push(part);
+    }
+  }
+  return sentences;
 }
 
 function createFallbackConversation(input: string): ConversationTurn[] {
@@ -262,7 +378,7 @@ function createFallbackConversation(input: string): ConversationTurn[] {
   return normalizeConversationTurns(turns);
 }
 
-function parseOpenAIConversation(raw: string): ConversationTurn[] {
+function parseRewrittenConversation(raw: string): ConversationTurn[] {
   const cleaned = raw
     .trim()
     .replace(/^```json/i, "")
@@ -294,27 +410,53 @@ function parseOpenAIConversation(raw: string): ConversationTurn[] {
   return normalizeConversationTurns(turns);
 }
 
-async function rewriteToConversation(input: string): Promise<ConversationTurn[]> {
-  if (!process.env.OPENAI_API_KEY) return [];
+const CONVERSATION_SCHEMA = {
+  type: "object",
+  properties: {
+    turns: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          speaker: { type: "string", enum: ["A", "B"] },
+          text: { type: "string" },
+        },
+        required: ["speaker", "text"],
+      },
+    },
+  },
+  required: ["turns"],
+};
 
-  const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+async function rewriteToConversation(input: string): Promise<ConversationTurn[]> {
+  if (!hasCloudflareCredentials) return [];
+  if (input.length > MAX_REWRITE_INPUT_CHARS) return [];
 
   try {
-    const completion = await withRetry(
+    const { response } = await withRetry(
       () =>
-        openai.chat.completions.create({
-          model: "gpt-4o-mini",
-          temperature: 0.8,
-          response_format: { type: "json_object" },
-          messages: buildConversationRewriteMessages(input),
-        }),
+        runWorkersAI<{ response?: unknown }>(
+          CHAT_MODEL,
+          {
+            messages: buildConversationRewriteMessages(input),
+            temperature: 0.8,
+            max_tokens: 4000,
+            response_format: {
+              type: "json_schema",
+              json_schema: CONVERSATION_SCHEMA,
+            },
+          },
+          60_000,
+        ),
       2,
       400,
     );
 
-    const content = completion.choices[0]?.message?.content ?? "";
-    if (!content) return [];
-    return parseOpenAIConversation(content);
+    if (!response) return [];
+    // JSON mode returns a parsed object, but fall back to text just in case.
+    return parseRewrittenConversation(
+      typeof response === "string" ? response : JSON.stringify(response),
+    );
   } catch (error) {
     console.warn("Conversation rewrite failed, using fallback mode:", error);
     return [];
@@ -390,6 +532,12 @@ export const generateAudioAction = action({
       throw new Error("Input text is empty. Please provide text to generate audio.");
     }
 
+    if (normalizedInput.length > MAX_INPUT_CHARS) {
+      throw new Error(
+        `Input text is too long (${normalizedInput.length} characters). The limit is ${MAX_INPUT_CHARS}.`,
+      );
+    }
+
     if (!process.env.DEEPGRAM_API_KEY) {
       throw new Error(
         "DEEPGRAM_API_KEY missing. Add it to your Convex environment variables.",
@@ -445,44 +593,17 @@ async function generateDeepgramTTS(
 export const generateThumbnailAction = action({
   args: { prompt: v.string() },
   handler: async (_, { prompt }) => {
-    if (!process.env.HUGGING_FACE_API_KEY) {
+    if (!hasCloudflareCredentials) {
       throw new Error(
-        "HUGGING_FACE_API_KEY missing. Add it to your Convex environment variables.",
+        "CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN missing. Add them to your Convex environment variables.",
       );
     }
 
-    const result = await withRetry(async () => {
-      const imageBuffer = await generateHuggingFaceImage(prompt);
-      const base64 = arrayBufferToBase64(imageBuffer);
-      return { base64, mime: "image/png" };
-    });
+    // FLUX.1 schnell returns a base64-encoded JPEG.
+    const { image } = await withRetry(() =>
+      runWorkersAI<{ image: string }>(IMAGE_MODEL, { prompt }, 90_000),
+    );
 
-    return result;
+    return { base64: image, mime: "image/jpeg" };
   },
 });
-
-/**
- * Generate image using Hugging Face Inference API (Stable Diffusion)
- */
-async function generateHuggingFaceImage(prompt: string): Promise<Uint8Array> {
-  const apiKey = process.env.HUGGING_FACE_API_KEY;
-  const modelId = "stabilityai/stable-diffusion-2-1";
-
-  const response = await fetch(
-    `https://api-inference.huggingface.co/models/${modelId}`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey!}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ inputs: prompt }),
-    },
-  );
-
-  if (!response.ok) {
-    throw new Error(`Hugging Face API error: ${response.statusText}`);
-  }
-
-  return new Uint8Array(await response.arrayBuffer());
-}

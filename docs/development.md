@@ -5,7 +5,7 @@
 - Node.js and npm
 - A Convex project
 - A Clerk application
-- OpenAI, Deepgram, and Hugging Face credentials to use generation features
+- Deepgram and Cloudflare Workers AI credentials to use generation features
 
 ## Install
 
@@ -32,9 +32,9 @@ npx convex dev
 Configure the following values as Convex deployment environment variables. They are read by Convex actions and the Clerk webhook handler:
 
 ```text
-OPENAI_API_KEY
 DEEPGRAM_API_KEY
-HUGGING_FACE_API_KEY
+CLOUDFLARE_ACCOUNT_ID
+CLOUDFLARE_API_TOKEN
 CLERK_WEBHOOK_SECRET
 ```
 
