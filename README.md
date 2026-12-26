@@ -13,7 +13,7 @@ PodcastX is an AI-powered podcast creation and discovery application. Users can 
 
 ## Technology
 
-Next.js App Router, React, TypeScript, Convex, Clerk, OpenAI, Deepgram, Hugging Face, and Tailwind CSS
+Next.js App Router, React, TypeScript, Convex, Clerk, Deepgram, Cloudflare Workers AI, and Tailwind CSS
 
 ## Documentation
 
